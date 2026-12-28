@@ -1,0 +1,75 @@
+name: Build RustLook for Windows
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Test and package Windows x64
+    runs-on: windows-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Prepare stable Rust and NSIS
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal --no-self-update
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          rustup default stable-x86_64-pc-windows-msvc
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          choco install nsis -y --no-progress
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - name: Test and compile
+        run: |
+          $env:ZIP_SAMPLE = (Resolve-Path sample.zip).Path
+          cargo test --locked
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo build --release --locked
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Copy-Item target/release/rustlook.exe .
+          if ((Get-Item rustlook.exe).VersionInfo.ProductVersion -ne '1.0.0') {
+            throw 'Unexpected RustLook version resource'
+          }
+
+      - name: Create installer and portable archive
+        run: |
+          $compiler = Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'NSIS\makensis.exe'
+          & $compiler setup.nsi
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Compress-Archive -Path rustlook.exe,README.md,RustLook.png,docs -DestinationPath RustLook-1.0.0-Portable.zip
+          $check = Join-Path $env:RUNNER_TEMP 'PortableCheck'
+          Expand-Archive RustLook-1.0.0-Portable.zip -DestinationPath $check
+          foreach ($file in 'rustlook.exe','README.md','RustLook.png','docs/images/browse.gif','docs/images/views.gif','docs/images/zoom.png') {
+            if ((Get-FileHash (Join-Path $check $file)).Hash -ne (Get-FileHash $file).Hash) { throw "Portable package mismatch for $file" }
+          }
+
+      - name: Verify installation, autostart and removal
+        run: |
+          $setup = (Resolve-Path .\RustLook-1.0.0-Setup.exe).Path
+          $dir = Join-Path $env:LOCALAPPDATA 'Programs\RustLook'
+          $app = Join-Path $dir 'rustlook.exe'
+          $run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+          $proc = Start-Process $setup -ArgumentList '/S' -Wait -PassThru
+          if ($proc.ExitCode -ne 0) { throw 'Installer failed' }
+          if ((Get-FileHash $app).Hash -ne (Get-FileHash rustlook.exe).Hash) { throw 'Installed binary mismatch' }
+          if ((Get-ItemPropertyValue $run RustLook) -ne ('"' + $app + '"')) { throw 'Startup registration failed' }
+          $proc = Start-Process "$dir\Uninstall.exe" -ArgumentList '/S' -Wait -PassThru
+          if ($proc.ExitCode -ne 0 -or (Test-Path $app) -or (Get-ItemProperty $run -Name RustLook -ErrorAction SilentlyContinue)) { throw 'Incomplete removal' }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RustLook-1.0.0-Windows-x64
+          if-no-files-found: error
+          compression-level: 0
+          path: |
+            RustLook-1.0.0-Setup.exe
+            RustLook-1.0.0-Portable.zip
